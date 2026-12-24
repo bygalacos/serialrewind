@@ -1,0 +1,111 @@
+name: build
+
+# module/module.prop is the single source of truth for the version.
+# Every push to main is built. If the version in module.prop has no tag yet,
+# the tag and the GitHub release are created automatically.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Sync versionCode with version
+        id: version
+        run: |
+          prop=module/module.prop
+          version="$(sed -n 's/^version=//p' "$prop")"
+          if ! [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]; then
+            echo "::error file=$prop::version must look like v1.2.3 (minor/patch 0-99), got '$version'"
+            exit 1
+          fi
+          code=$(( BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] ))
+          sed -i "s/^versionCode=.*/versionCode=$code/" "$prop"
+          grep -qx "versionCode=$code" "$prop"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building $version ($code)"
+
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        id: ndk
+        with:
+          ndk-version: r26d
+
+      - name: Build serialrewind (arm64)
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p module/bin
+          "$TC/aarch64-linux-android26-clang" -O2 -Wall -Wextra \
+            -Wl,-z,max-page-size=16384 \
+            src/serialrewind.c -o module/bin/serialrewind
+          "$TC/llvm-strip" module/bin/serialrewind
+          file module/bin/serialrewind
+          "$TC/llvm-readelf" -lW module/bin/serialrewind
+
+      - name: Package flashable module
+        run: |
+          cd module
+          zip -r9 ../serialrewind.zip .
+          cd ..
+          unzip -l serialrewind.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: serialrewind
+          path: serialrewind.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Check whether this version is already tagged
+        id: check
+        run: |
+          tags="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$VERSION" --jq '.[].ref')"
+          if grep -qxF "refs/tags/$VERSION" <<< "$tags"; then
+            echo "::notice::$VERSION is already tagged, no release created. Bump version in module/module.prop to release."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download module zip
+        if: steps.check.outputs.new == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: serialrewind
+
+      - name: Create tag and release
+        if: steps.check.outputs.new == 'true'
+        run: |
+          gh release create "$VERSION" serialrewind.zip \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION" \
+            --generate-notes

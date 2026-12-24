@@ -1,0 +1,6 @@
+id=serialrewind
+name=serialrewind
+version=v0.0.1
+versionCode=1
+author=bygalacos
+description=Restores property serials to cold-boot values after a KernelSU soft reboot.
